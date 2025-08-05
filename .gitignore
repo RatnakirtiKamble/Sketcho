@@ -6,3 +6,5 @@ Output/
 sketches/
 Voxels/
 Sketcho/
+checkpoints_mvcnn/
+Utils/voxelgenerator.py/
