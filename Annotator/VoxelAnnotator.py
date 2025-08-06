@@ -12,16 +12,16 @@ FOLDERS = [
     'vase', 'wardrobe', 'xbox'
 ]
 
-with open('Annotations/sketchToVoxel.csv', 'a', newline='') as manifest_file:
+with open('Annotations/sketchToSDF.csv', 'a', newline='') as manifest_file:
     writer = csv.writer(manifest_file)
-    writer.writerow(['source_voxel', 'category', 'split', 'front_view', 'top_view', 'side_view'])
+    writer.writerow(['source_sdf', 'category', 'split', 'front_view', 'top_view', 'side_view'])
 
     for folder in FOLDERS:
         for split in ['train', 'test']:
-            input_dir = f'Voxels/{folder}/{split}'
+            input_dir = f'SDF_Data/{folder}/{split}'
             if os.path.exists(input_dir):
                 for file in os.listdir(input_dir):
-                    if file.endswith('.npy'):
+                    if file.endswith('.npz'):
                         voxel_path = os.path.join(input_dir, file)
                         base_name = os.path.splitext(file)[0]
 

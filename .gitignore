@@ -6,5 +6,6 @@ Output/
 sketches/
 Voxels/
 Sketcho/
-checkpoints_mvcnn/
+checkpoints_sdf/
 Utils/voxelgenerator.py/
+SDF_Data/

@@ -2,59 +2,68 @@ import torch
 import torch.nn as nn
 import torchvision.models as models
 
-class VoxelDecoder(nn.Module):
-    def __init__(self, latent_dim=512, voxel_res=64):
+class SDFDecoder(nn.Module):
+    def __init__(self, latent_dim=512, point_coord_dim=3, hidden_dim=512, num_layers=8):
         super().__init__()
         self.latent_dim = latent_dim
+        self.point_coord_dim = point_coord_dim
+        input_dim = latent_dim + point_coord_dim
+
+        # Define layers in blocks
+        self.block1 = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
+        )
         
-        # Project to a larger base for the wider decoder
-        self.fc = nn.Linear(latent_dim, 1024 * 4 * 4 * 4)
-
-        # Increased channel counts in each layer
-        self.deconv_layers = nn.Sequential(
-            nn.ConvTranspose3d(1024, 512, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm3d(512),
-            nn.ReLU(),
-            nn.Dropout(p=0.4),
-
-            nn.ConvTranspose3d(512, 256, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm3d(256),
-            nn.ReLU(),
-            nn.Dropout(p=0.4),
-
-            nn.ConvTranspose3d(256, 128, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm3d(128),
-            nn.ReLU(),
-            nn.Dropout(p=0.4),
-            nn.ConvTranspose3d(128, 1, kernel_size=4, stride=2, padding=1)
+        # The layer where the skip connection is re-injected
+        self.block2 = nn.Sequential(
+            nn.Linear(hidden_dim + input_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
         )
 
-    def forward(self, x):
-        x = self.fc(x)
-        x = x.view(-1, 1024, 4, 4, 4) # Update the reshape view
-        x = self.deconv_layers(x)
-        return x
+        self.final_layer = nn.Linear(hidden_dim, 1)
 
-class SketchToVoxel(nn.Module):
+    def forward(self, decoder_input):
+        # The original input is saved for the skip connection
+        x_initial = decoder_input
+
+        # Pass through the first block of layers
+        x = self.block1(x_initial)
+
+        # Create the skip connection by concatenating the original input
+        x_skip = torch.cat([x, x_initial], dim=1)
+        
+        # Pass through the second block
+        x = self.block2(x_skip)
+        
+        # Pass through the final layer to get the SDF value
+        output = self.final_layer(x)
+        return output
+
+class SDFModel(nn.Module):
+    # This class remains exactly the same as before
     def __init__(self, latent_dim=512):
         super().__init__()
-
-        resnet = models.resnet34(weights='IMAGENET1K_V1') # Changed from resnet18
-        
-        # The rest of the code remains the same...
+        resnet = models.resnet34(weights='IMAGENET1K_V1')
         resnet.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
         self.encoder = nn.Sequential(*list(resnet.children())[:-1])
-        self.projector = nn.Linear(512, latent_dim) # ResNet-34 also outputs 512 features
-        self.decoder = VoxelDecoder(latent_dim)
+        self.projector = nn.Linear(512, latent_dim)
+        self.decoder = SDFDecoder(latent_dim)
 
-    def forward(self, sketch_image):
-        # Pass image through the encoder
-        features = self.encoder(sketch_image)
-        # Flatten the features
-        features = features.view(features.size(0), -1) 
-        # Project to our latent space
-        latent_vector = self.projector(features)
+    def forward(self, views, points):
+        latent_vectors = [self.projector(self.encoder(view).view(-1, 512)) for view in views]
+        latent_stack = torch.stack(latent_vectors)
+        fused_latent, _ = torch.max(latent_stack, dim=0)
         
-        # Pass the latent vector to the decoder to generate the voxel grid
-        voxel_output = self.decoder(latent_vector)
-        return voxel_output
+        batch_size, num_points, _ = points.shape
+        fused_latent_repeated = fused_latent.unsqueeze(1).repeat(1, num_points, 1)
+        
+        decoder_input = torch.cat([fused_latent_repeated, points], dim=2)
+        decoder_input = decoder_input.view(batch_size * num_points, -1)
+        
+        predicted_sdfs = self.decoder(decoder_input)
+        
+        return predicted_sdfs.view(batch_size, num_points, 1)

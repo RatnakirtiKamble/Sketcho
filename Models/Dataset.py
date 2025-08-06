@@ -5,7 +5,7 @@ from torch.utils.data import Dataset
 from PIL import Image
 import cv2
 
-class MVDataset(Dataset):
+class SDFDataset(Dataset):
     def __init__(self, manifest_path, sketch_transform=None):
         self.manifest = pd.read_csv(manifest_path)
         self.sketch_transform = sketch_transform
@@ -15,30 +15,32 @@ class MVDataset(Dataset):
         return len(self.manifest)
 
     def __getitem__(self, idx):
-        row = self.manifest.iloc[[idx]].squeeze() # Get a Series
-        sketch_paths = [row['front_view'], row['top_view'], row['side_view']]
-        sketches_pil = [Image.open(p).convert('L') for p in sketch_paths]
-        sketches_np = [np.array(s) for s in sketches_pil] # Convert to numpy for OpenCV
-
-        processed_sketches = []
-        for sketch_np in sketches_np:
-            # Assuming black background, so invert first to get white object on black
-            inverted_sketch = cv2.bitwise_not(sketch_np)
-
-            # Apply Canny edge detection
-            edges = cv2.Canny(inverted_sketch, threshold1=100, threshold2=200) # Adjust thresholds
-
-            # Invert again to get black edges on white
+        row = self.manifest.iloc[idx]
+        
+        # --- 1. Load and process the three sketch views ---
+        sketch_paths = [row[view] for view in self.views]
+        sketches = []
+        for path in sketch_paths:
+            # Load original render
+            pil_image = Image.open(path).convert('L')
+            np_image = np.array(pil_image)
+            # Convert to edge map
+            inverted_image = cv2.bitwise_not(np_image)
+            edges = cv2.Canny(inverted_image, threshold1=100, threshold2=200)
             edges_on_white = cv2.bitwise_not(edges)
+            processed_pil = Image.fromarray(edges_on_white)
+            sketches.append(processed_pil)
 
-            # Convert back to PIL Image
-            processed_sketches.append(Image.fromarray(edges_on_white))
-
+        # Apply torchvision transforms
         if self.sketch_transform:
-            processed_sketches = [self.sketch_transform(s) for s in processed_sketches]
+            sketches = [self.sketch_transform(s) for s in sketches]
+        
+        # --- 2. Load the corresponding SDF data ---
+        # Update path to point to the new SDF_Data directory
+        sdf_path = row['source_sdf']
+        
+        sdf_data = np.load(sdf_path)
+        points = torch.from_numpy(sdf_data['points'])
+        sdf_values = torch.from_numpy(sdf_data['sdf'])
 
-        voxel_path = row['source_voxel']
-        voxel_grid = np.load(voxel_path)
-        voxel_tensor = torch.from_numpy(voxel_grid).float().unsqueeze(0)
-
-        return processed_sketches[0], processed_sketches[1], processed_sketches[2], voxel_tensor
+        return sketches[0], sketches[1], sketches[2], points, sdf_values
