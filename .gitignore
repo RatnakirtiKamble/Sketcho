@@ -1,11 +1,12 @@
 Annotations/
 checkpoints/
-ModelNet40/
-Objects/
 Output/
-sketches/
-Voxels/
 Sketcho/
 checkpoints_sdf/
 Utils/voxelgenerator.py/
-SDF_Data/
+Datasets/
+trainmvcnn.py
+check.py 
+MVCNN/
+checkpoints_stage2
+checkpoints_stage1

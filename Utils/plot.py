@@ -27,9 +27,9 @@ def plot_loss_curve(checkpoint_dir, output_file='loss_curve.png'):
             checkpoint = torch.load(path, map_location='cpu', weights_only=True)
             
             # Check if the necessary keys exist
-            if 'epoch' in checkpoint and 'loss' in checkpoint and 'val_loss' in checkpoint:
+            if 'epoch' in checkpoint and 'train_loss' in checkpoint and 'val_loss' in checkpoint:
                 epoch = checkpoint['epoch']
-                train_loss = checkpoint['loss']
+                train_loss = checkpoint['train_loss']
                 val_loss = checkpoint['val_loss']
                 loss_data[epoch] = {'train': train_loss, 'val': val_loss}
             else:
@@ -75,7 +75,7 @@ def plot_loss_curve(checkpoint_dir, output_file='loss_curve.png'):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Plot training and validation loss from model checkpoints.")
-    parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints_sdf", help="Directory containing the .pth checkpoint files.")
+    parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints_stage1", help="Directory containing the .pth checkpoint files.")
     parser.add_argument("--output", type=str, default="loss_curve.png", help="Path to save the output plot image.")
     args = parser.parse_args()
     

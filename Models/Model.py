@@ -1,69 +1,157 @@
+import math
 import torch
 import torch.nn as nn
-import torchvision.models as models
+import torchvision
 
-class SDFDecoder(nn.Module):
-    def __init__(self, latent_dim=512, point_coord_dim=3, hidden_dim=512, num_layers=8):
+# -------------------- Positional Encoder --------------------
+class PositionalEncoder(nn.Module):
+    """Encodes 3D coordinates into a higher-dimensional space."""
+    def __init__(self, in_dim=3, num_freqs=6, include_input=True):
         super().__init__()
+        self.num_freqs = num_freqs
+        self.include_input = include_input
+        self.freq_bands = 2.0 ** torch.arange(num_freqs)
+        
+        self.output_dim = 0
+        if include_input:
+            self.output_dim += in_dim
+        self.output_dim += self.num_freqs * in_dim * 2
+
+    def forward(self, coords):
+        """
+        Args:
+            coords (torch.Tensor): Coordinates of shape (B, N, 3)
+        Returns:
+            torch.Tensor: Encoded coordinates of shape (B, N, output_dim)
+        """
+        outputs = []
+        if self.include_input:
+            outputs.append(coords)
+        
+        # Reshape for broadcasting
+        points_expanded = coords.unsqueeze(-2)
+        freqs = self.freq_bands.to(coords.device).view(1, 1, -1, 1)
+        
+        # Apply sin and cos functions
+        scaled_points = points_expanded * freqs
+        sines = torch.sin(scaled_points)
+        cosines = torch.cos(scaled_points)
+        
+        # Flatten and append
+        outputs.append(sines.flatten(start_dim=-2))
+        outputs.append(cosines.flatten(start_dim=-2))
+        
+        return torch.cat(outputs, dim=-1)
+
+# -------------------- SIREN Decoder (Unchanged) --------------------
+class Sine(nn.Module):
+    def __init__(self, w0=30.0):
+        super().__init__()
+        self.w0 = w0
+
+    def forward(self, x):
+        return torch.sin(self.w0 * x)
+
+def init_siren_layer(layer, is_first=False, w0=30.0):
+    with torch.no_grad():
+        in_dim = layer.weight.size(1)
+        if is_first:
+            bound = 1 / in_dim
+        else:
+            bound = math.sqrt(6 / in_dim) / w0
+        layer.weight.uniform_(-bound, bound)
+
+class SirenDecoder(nn.Module):
+    def __init__(self, in_dim=3, latent_dim=128, hidden=256, hidden_layers=5, w0=30.0):
+        super().__init__()
+        self.w0 = w0
         self.latent_dim = latent_dim
-        self.point_coord_dim = point_coord_dim
-        input_dim = latent_dim + point_coord_dim
+        net_in = in_dim + latent_dim
+        layers = []
+        layers.append(nn.Linear(net_in, hidden))
+        layers.append(Sine(w0=w0))
+        for i in range(hidden_layers - 1):
+            layers.append(nn.Linear(hidden, hidden))
+            layers.append(Sine(w0=w0))
+        layers.append(nn.Linear(hidden, 1))
+        self.net = nn.Sequential(*layers)
 
-        # Define layers in blocks
-        self.block1 = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
-        )
-        
-        # The layer where the skip connection is re-injected
-        self.block2 = nn.Sequential(
-            nn.Linear(hidden_dim + input_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
-        )
+        init_siren_layer(self.net[0], is_first=True, w0=w0)
+        for m in self.net[1:]:
+            if isinstance(m, nn.Linear):
+                init_siren_layer(m, is_first=False, w0=w0)
 
-        self.final_layer = nn.Linear(hidden_dim, 1)
+    def forward(self, coords, latent):
+        B, N, _ = coords.shape
+        latent_exp = latent.unsqueeze(1).expand(-1, N, -1)
+        inp = torch.cat([coords, latent_exp], dim=-1)
+        out = self.net(inp.view(B*N, -1))
+        return out.view(B, N, 1)
 
-    def forward(self, decoder_input):
-        # The original input is saved for the skip connection
-        x_initial = decoder_input
-
-        # Pass through the first block of layers
-        x = self.block1(x_initial)
-
-        # Create the skip connection by concatenating the original input
-        x_skip = torch.cat([x, x_initial], dim=1)
-        
-        # Pass through the second block
-        x = self.block2(x_skip)
-        
-        # Pass through the final layer to get the SDF value
-        output = self.final_layer(x)
-        return output
-
-class SDFModel(nn.Module):
-    # This class remains exactly the same as before
-    def __init__(self, latent_dim=512):
+# -------------------- MVCNN Encoder (Unchanged) --------------------
+class MVCNNEncoder(nn.Module):
+    def __init__(self, in_channels=1, base_model='resnet34', feature_dim=256, pretrained=True):
         super().__init__()
-        resnet = models.resnet34(weights='IMAGENET1K_V1')
-        resnet.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
-        self.encoder = nn.Sequential(*list(resnet.children())[:-1])
-        self.projector = nn.Linear(512, latent_dim)
-        self.decoder = SDFDecoder(latent_dim)
+        if base_model == 'resnet34':
+            weights = torchvision.models.ResNet34_Weights.DEFAULT if pretrained else None
+            self.backbone = torchvision.models.resnet34(weights=weights)
+        elif base_model == 'resnet18':
+            weights = torchvision.models.ResNet18_Weights.DEFAULT if pretrained else None
+            self.backbone = torchvision.models.resnet18(weights=weights)
+        else:
+            raise NotImplementedError(f"Base model '{base_model}' not implemented.")
+        
+        feat_dim = self.backbone.fc.in_features
+        self.backbone.fc = nn.Identity()
+        self.fc = nn.Linear(feat_dim, feature_dim)
+        self.feature_dim = feature_dim
 
-    def forward(self, views, points):
-        latent_vectors = [self.projector(self.encoder(view).view(-1, 512)) for view in views]
-        latent_stack = torch.stack(latent_vectors)
-        fused_latent, _ = torch.max(latent_stack, dim=0)
+        if in_channels != 3:
+            conv1 = self.backbone.conv1
+            new_conv1 = nn.Conv2d(in_channels, conv1.out_channels,
+                                  kernel_size=conv1.kernel_size, stride=conv1.stride,
+                                  padding=conv1.padding, bias=conv1.bias is not None)
+            with torch.no_grad():
+                if conv1.weight.shape[1] == 3:
+                    new_conv1.weight[:] = conv1.weight.mean(dim=1, keepdim=True)
+            self.backbone.conv1 = new_conv1
+
+    def forward(self, views):
+        B, V, C, H, W = views.shape
+        x = views.view(B*V, C, H, W)
+        feat = self.backbone(x)
+        feat = self.fc(feat)
+        feat = feat.view(B, V, self.feature_dim)
+        pooled = feat.mean(dim=1)
+        return pooled
+
+# -------------------- Combined Model (MODIFIED FOR CURRICULUM) --------------------
+class MVC_SIREN(nn.Module):
+    def __init__(self, img_channels=1, latent_dim=256, siren_hidden=256, num_freqs=6, use_pe=True):
+        super().__init__()
+        self.use_pe = use_pe
+        self.encoder = MVCNNEncoder(in_channels=img_channels, feature_dim=latent_dim, base_model='resnet34', pretrained=True)
         
-        batch_size, num_points, _ = points.shape
-        fused_latent_repeated = fused_latent.unsqueeze(1).repeat(1, num_points, 1)
+        self.positional_encoder = PositionalEncoder(in_dim=3, num_freqs=num_freqs)
         
-        decoder_input = torch.cat([fused_latent_repeated, points], dim=2)
-        decoder_input = decoder_input.view(batch_size * num_points, -1)
+        # The input dimension for the decoder now depends on whether we use PE
+        if self.use_pe:
+            decoder_in_dim = self.positional_encoder.output_dim
+        else:
+            decoder_in_dim = 3 # Just raw (x,y,z) coordinates
+            
+        # Made the decoder deeper to increase its capacity
+        self.decoder = SirenDecoder(in_dim=decoder_in_dim, latent_dim=latent_dim, hidden=siren_hidden, hidden_layers=8)
+
+    def forward(self, views, query_points):
+        # views: (B, V, C, H, W), query_points: (B, N, 3)
+        z = self.encoder(views)
         
-        predicted_sdfs = self.decoder(decoder_input)
-        
-        return predicted_sdfs.view(batch_size, num_points, 1)
+        # Conditionally apply positional encoding based on the flag
+        if self.use_pe:
+            coords_encoded = self.positional_encoder(query_points)
+        else:
+            coords_encoded = query_points
+            
+        sdf = self.decoder(coords_encoded, z)
+        return sdf
