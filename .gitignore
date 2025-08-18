@@ -8,5 +8,6 @@ Datasets/
 trainmvcnn.py
 check.py 
 MVCNN/
-checkpoints_stage2
-checkpoints_stage1
+checkpoints_mvcnn/
+checkpoints1/
+Data/

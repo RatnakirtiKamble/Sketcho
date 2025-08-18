@@ -1,84 +1,96 @@
-import os
-import csv
-import numpy as np
+# dataset_loader.py
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import numpy as np
 from PIL import Image
-import torchvision.transforms as T
+from torchvision import transforms
 
-class SDFSketchDataset(Dataset):
-    def __init__(self, annotations_file, num_points_per_obj=16000,
-                 img_size=224, in_channels=1):
-        super().__init__()
-        self.num_points = num_points_per_obj
-        self.img_size = img_size
-        self.in_channels = in_channels
-        
-        # Read CSV annotations
-        self.items = []
-        with open(annotations_file, 'r', newline='') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                self.items.append({
-                    "sdf_path": row["source_sdf"],
-                    "front": row["front_view"],
-                    "top": row["top_view"],
-                    "side": row["side_view"],
-                    "category": row["category"],
-                    "split": row["split"],
-                    "name": os.path.splitext(os.path.basename(row["source_sdf"]))[0]
-                })
-        
-        # Image transform
-        tlist = []
-        if in_channels == 1:
-            tlist.append(T.Grayscale(num_output_channels=1))
-        tlist += [
-            T.Resize((img_size, img_size)), 
-            T.ToTensor(),
-            T.Normalize((0.5,), (0.5,))]
-        self.transform = T.Compose(tlist)
+class SketchSDFDataset(Dataset):
+    def __init__(self, csv_file, transform=None, truncate_dist=0.1):
+        """
+        csv_file: path to annotations.csv
+        transform: torchvision transforms applied to sketches
+        truncate_dist: max |SDF| value (clamping range)
+        """
+        self.df = pd.read_csv(csv_file)
+        self.truncate_dist = truncate_dist
+        self.transform = transform or transforms.Compose([
+            transforms.Grayscale(),  # ensure 1 channel
+            transforms.ToTensor(),
+            transforms.Normalize([0.5], [0.5])
+        ])
 
     def __len__(self):
-        return len(self.items)
+        return len(self.df)
 
     def __getitem__(self, idx):
-        item = self.items[idx]
-        
-        # Load SDF points
-        sdf_data = np.load(item["sdf_path"])
-        points = sdf_data["points"]  # (M, 3)
-        sdf = sdf_data["sdf"]        # (M,)
+        row = self.df.iloc[idx]
 
-        # Randomly sample points
-        M = points.shape[0]
-        if self.num_points < M:
-            ids = np.random.choice(M, self.num_points, replace=False)
+        # Load SDF (from new generator: separate on/off surface)
+        sdf_path = row['source_sdf']
+        sdf_data = np.load(sdf_path)
+
+        on_xyz  = torch.from_numpy(sdf_data['on_xyz'].astype(np.float32))
+        off_xyz = torch.from_numpy(sdf_data['off_xyz'].astype(np.float32))
+        sdf_on  = torch.from_numpy(sdf_data['on_sdf'].astype(np.float32)).unsqueeze(-1)
+        sdf_off = torch.from_numpy(sdf_data['off_sdf'].astype(np.float32)).unsqueeze(-1)
+
+        # 🔧 Clamp SDF values to truncate_dist
+        if self.truncate_dist is not None:
+            sdf_on  = torch.clamp(sdf_on,  -self.truncate_dist, self.truncate_dist)
+            sdf_off = torch.clamp(sdf_off, -self.truncate_dist, self.truncate_dist)
+
+        # Normals: either provided or approximated
+        if 'on_norm' in sdf_data:
+            on_norm = torch.from_numpy(sdf_data['on_norm'].astype(np.float32))
+            has_normals = True
         else:
-            ids = np.random.choice(M, self.num_points, replace=True)
-        pts = points[ids].astype(np.float32)
-        sdfs = sdf[ids].astype(np.float32)
+            # If normals are not provided, we generate random ones as placeholders,
+            # but mark that normals are unavailable so the loss can ignore them.
+            on_norm = torch.randn_like(on_xyz)
+            on_norm = on_norm / on_norm.norm(dim=-1, keepdim=True)
+            has_normals = False
 
-        # Load sketches (front, top, side)
-        views = []
-        for img_path in [item["front"], item["top"], item["side"]]:
-            if os.path.exists(img_path):
-                if self.in_channels == 1:
-                    img = Image.open(img_path).convert("L")  # keep single-channel
-                else:
-                    img = Image.open(img_path).convert("RGB")
+        # Load sketches
+        sketch_paths = [row['front_view'], row['top_view'], row['side_view']]
+        sketches = []
+        for sp in sketch_paths:
+            img = Image.open(sp).convert('L')  # grayscale
+            img_tensor = self.transform(img)    # (1,H,W)
+            sketches.append(img_tensor)
+        sketches_tensor = torch.stack(sketches, dim=0)  # (V=3,1,H,W)
 
-            else:
-                img = Image.new("RGB", (self.img_size, self.img_size), (255, 255, 255))
-            img = self.transform(img)
-            views.append(img)
-        views = torch.stack(views, dim=0)  # (3, C, H, W)
-
-        return {
-            "points": torch.from_numpy(pts),  # (N,3)
-            "sdf": torch.from_numpy(sdfs),    # (N,)
-            "views": views,                   # (3, C, H, W)
-            "category": item["category"],
-            "split": item["split"],
-            "name": item["name"]
+        sample = {
+            'sketches': sketches_tensor,
+            'sdf_on': sdf_on,
+            'sdf_off': sdf_off,
+            'on_xyz': on_xyz,
+            'on_norm': on_norm,
+            'off_xyz': off_xyz,
+            'has_normals': has_normals,
+            'category': row['category'],
+            'split': row['split']
         }
+        return sample
+
+
+# Example usage / sanity check
+if __name__ == "__main__":
+    dataset = SketchSDFDataset("annotations.csv", truncate_dist=0.1)
+    loader = DataLoader(dataset, batch_size=2, shuffle=True)
+
+    for batch in loader:
+        sketches = batch['sketches']           # (B, V, 1, H, W)
+        sdf_on = batch['sdf_on']               # (B, Ms, 1)
+        sdf_off = batch['sdf_off']             # (B, Mo, 1)
+        on_xyz = batch['on_xyz']               # (B, Ms, 3)
+        on_norm = batch['on_norm']             # (B, Ms, 3)
+        off_xyz = batch['off_xyz']             # (B, Mo, 3)
+        print("Batch sketches shape:", sketches.shape)
+        print("Batch on_xyz shape:", on_xyz.shape)
+        print("Batch off_xyz shape:", off_xyz.shape)
+        print("SDF range after clamp: [{:.4f}, {:.4f}]".format(
+            sdf_on.min().item(), sdf_on.max().item()
+        ))
+        break

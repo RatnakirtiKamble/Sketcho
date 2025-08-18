@@ -1,313 +1,105 @@
-# import bpy
-# import os
-
-# # === CONFIGURATION ===
-
-# folders = [
-#     'airplane', 'bathtub', 'bed', 'bench', 'bookshelf',
-#     'bottle', 'bowl', 'car', 'chair', 'cone',
-#     'cup', 'curtain', 'desk', 'door', 'dresser',
-#     'flower_pot', 'glass_box', 'guitar', 'keyboard',
-#     'lamp', 'laptop', 'mantel', 'monitor', 'night_stand',
-#     'person', 'piano', 'plant', 'radio', 'range_hood',
-#     'sink', 'sofa', 'stairs', 'stool', 'table',
-#     'tent', 'toilet', 'tv_stand', 'vase', 'wardrobe', 'xbox'
-# ]
-
-# views = {
-#     "front": ((2.5, -2.5, 2.0), (1.1, 0, 0.78)),
-#     "top":   ((0, 0, 5.0), (0, 0, 0)),
-#     "side":  ((5.0, 0, 1.5), (1.57, 0, 1.57))
-# }
-
-# # === CLEANUP FUNCTIONS ===
-
-# def clear_scene():
-#     bpy.ops.object.select_all(action='SELECT')
-#     bpy.ops.object.delete(use_global=False)
-#     for block in bpy.data.meshes:
-#         if block.users == 0:
-#             bpy.data.meshes.remove(block)
-#     for obj in bpy.data.objects:
-#         if obj.users == 0:
-#             bpy.data.objects.remove(obj)
-
-# def ensure_sun():
-#     if 'SceneKeyLight' not in bpy.data.objects:
-#         light_data = bpy.data.lights.new(name='SceneKeyLight', type='SUN')
-#         light_obj = bpy.data.objects.new(name='SceneKeyLight', object_data=light_data)
-#         bpy.context.collection.objects.link(light_obj)
-#         light_obj.location = (5, -5, 5)
-
-# def setup_render():
-#     scene = bpy.context.scene
-#     scene.render.engine = 'BLENDER_EEVEE'
-#     scene.render.resolution_x = 224
-#     scene.render.resolution_y = 224
-#     scene.render.image_settings.file_format = 'PNG'
-#     scene.render.use_freestyle = True
-#     layer = scene.view_layers[0]
-#     layer.use_freestyle = True
-#     if "LineStyle" in bpy.data.linestyles:
-#         bpy.data.linestyles["LineStyle"].thickness = 1.0
-
-# def convert_and_clean_objects():
-#     for obj in bpy.context.selected_objects:
-#         # Convert curves to mesh
-#         if obj.type == 'CURVE':
-#             bpy.context.view_layer.objects.active = obj
-#             bpy.ops.object.convert(target='MESH')
-
-#     for obj in bpy.context.selected_objects:
-#         if obj.type == 'MESH':
-#             bpy.context.view_layer.objects.active = obj
-#             obj.select_set(True)
-#             bpy.ops.object.mode_set(mode='EDIT')
-#             bpy.ops.mesh.select_all(action='SELECT')
-#             bpy.ops.mesh.normals_make_consistent(inside=False)
-#             bpy.ops.object.mode_set(mode='OBJECT')
-
-# # === RENDERING FUNCTION ===
-
-# def render_obj_from_views(obj_path, output_dir):
-#     clear_scene()
-
-#     try:
-#         bpy.ops.import_scene.obj(filepath=obj_path, use_split_objects=False, use_split_groups=False)
-#     except Exception as e:
-#         print(f"[IMPORT FAILED] {obj_path}: {e}")
-#         return
-
-#     convert_and_clean_objects()
-
-#     # Use first mesh object to center and scale
-#     obj = [o for o in bpy.context.selected_objects if o.type == 'MESH'][0]
-#     bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-#     obj.location = (0, 0, 0)
-#     scale = 1.0 / max(obj.dimensions)
-#     obj.scale = (scale, scale, scale)
-
-#     ensure_sun()
-
-#     for view_name, (loc, rot) in views.items():
-#         os.makedirs(output_dir, exist_ok=True)
-
-#         bpy.ops.object.camera_add(location=loc)
-#         cam = bpy.context.active_object
-#         cam.rotation_euler = rot
-#         bpy.context.scene.camera = cam
-
-#         output_file = os.path.join(output_dir, os.path.basename(obj_path).replace('.obj', f'_{view_name}.png'))
-#         bpy.context.scene.render.filepath = output_file
-
-#         bpy.ops.render.render(write_still=True)
-#         bpy.data.objects.remove(cam, do_unlink=True)
-
-# # === MAIN EXECUTION ===
-
-# setup_render()
-# rendered_count = 0
-# total_files = sum(
-#     len(files)
-#     for folder in folders
-#     for split in ['train', 'test']
-#     if os.path.exists(f'converted/{folder}/{split}')
-#     for _, _, files in os.walk(f'converted/{folder}/{split}')
-#     if files
-# )
-
-
-
-# for folder in folders:
-#     for split in ['train', 'test']:
-#         input_dir = f'converted/{folder}/{split}'
-#         output_dir = f'sketches/{folder}/{split}'
-
-#         if not os.path.exists(input_dir):
-#             print(f"[SKIP] Missing folder: {input_dir}")
-#             continue
-
-#         os.makedirs(output_dir, exist_ok=True)
-
-#         for file in os.listdir(input_dir):
-#             if file.endswith('.obj'):
-#                 obj_path = os.path.join(input_dir, file)
-#                 render_obj_from_views(obj_path, output_dir)
-
-#             print(f"[{rendered_count}/{total_files}] Rendering: {folder}/{split}/{file}")
-#             render_obj_from_views(obj_path, output_dir)
-#             print(f"→ Saved: {os.path.basename(file).replace('.obj','')}_front.png, _top.png, _side.png\n")
-
-import bpy
 import os
-import csv
-import signal
+import numpy as np
+from PIL import Image
+from tqdm import tqdm
+import cv2
+from perlin_noise import PerlinNoise
+from scipy.ndimage import map_coordinates
+import multiprocessing
 
-# === CONFIGURATION ===
+# --- TUNABLE PARAMETERS ---
+# How "detailed" the wiggles are. Higher numbers mean more frequent zig-zags.
+OCTAVES = 6 
+# How "strong" the wiggles are. Higher numbers mean more distortion.
+STRENGTH = 3.0
+# ---------------------------
 
-folders = [
-    'airplane', 'bathtub', 'bed', 'bench', 'bookshelf',
-    'bottle', 'bowl', 'car', 'chair', 'cone',
-    'cup', 'curtain', 'desk', 'door', 'dresser',
-    'flower_pot', 'glass_box', 'guitar', 'keyboard',
-    'lamp', 'laptop', 'mantel', 'monitor', 'night_stand',
-    'person', 'piano', 'plant', 'radio', 'range_hood',
-    'sink', 'sofa', 'stairs', 'stool', 'table',
-    'tent', 'toilet', 'tv_stand', 'vase', 'wardrobe', 'xbox'
-]
+# --- FOLDERS ---
+# This should be the folder with your ORIGINAL RENDERED images (gray object on black)
+SOURCE_DIR = "./Sketches" 
+# A new folder to save the final augmented outlines
+TARGET_DIR = "./Sketches_Augmented_Final"
 
-views = {
-    "front": ((2.5, -2.5, 2.0), (1.1, 0, 0.78)),
-    "top":   ((0, 0, 5.0), (0, 0, 0)),
-    "side":  ((5.0, 0, 1.5), (1.57, 0, 1.57))
-}
+# --- CORE IMAGE PROCESSING FUNCTIONS ---
 
-# === HELPER FUNCTIONS ===
-class TimeoutException(Exception):
-    pass
+def generate_noise_map(noise_generator, height, width, offset=0):
+    """Generates a 2D Perlin noise map."""
+    grid_y, grid_x = np.meshgrid(np.arange(height), np.arange(width), indexing='ij')
+    coords = np.stack([(grid_y + offset) / 100.0, (grid_x + offset) / 100.0], axis=-1)
+    flat_coords = coords.reshape(-1, 2)
+    noise_values = np.array([noise_generator(coord.tolist()) for coord in flat_coords])
+    return noise_values.reshape(height, width).astype(np.float32)
 
-def timeout_handler(signum, frame):
-    raise TimeoutException
+def apply_wobble(image_np, noise_generator, strength):
+    """Applies a displacement map to an image."""
+    height, width = image_np.shape
+    dx_map = generate_noise_map(noise_generator, height, width, offset=0)
+    dy_map = generate_noise_map(noise_generator, height, width, offset=100)
+    dx_map *= strength
+    dy_map *= strength
+    y_coords, x_coords = np.indices((height, width))
+    distorted_coords = [y_coords + dy_map, x_coords + dx_map]
+    wobbly_image_np = map_coordinates(image_np, distorted_coords, order=1, cval=255) # cval=255 for white background
+    return wobbly_image_np.astype(np.uint8)
 
-# Set the alarm signal handler
-signal.signal(signal.SIGALRM, timeout_handler)
+# --- WORKER FUNCTION FOR MULTIPROCESSING ---
 
-def clear_scene():
-    if bpy.ops.object.mode_set.poll():
-        bpy.ops.object.mode_set(mode='OBJECT')
-    bpy.ops.object.select_all(action='SELECT')
-    bpy.ops.object.delete(use_global=False)
-    for block in bpy.data.meshes:
-        if block.users == 0:
-            bpy.data.meshes.remove(block)
-    for block in bpy.data.objects:
-        if block.users == 0:
-            bpy.data.objects.remove(block)
-
-def ensure_sun():
-    if 'SceneKeyLight' not in bpy.data.objects:
-        light_data = bpy.data.lights.new(name='SceneKeyLight', type='SUN')
-        light_obj = bpy.data.objects.new(name='SceneKeyLight', object_data=light_data)
-        bpy.context.collection.objects.link(light_obj)
-        light_obj.location = (5, -5, 5)
-
-def setup_render():
-    scene = bpy.context.scene
-    scene.render.engine = 'BLENDER_EEVEE'
-    scene.render.resolution_x = 224
-    scene.render.resolution_y = 224
-    scene.render.image_settings.file_format = 'PNG'
-    scene.render.film_transparent = True
-    scene.render.use_freestyle = True
-    layer = scene.view_layers[0]
-    layer.use_freestyle = True
-    if "LineStyle" in bpy.data.linestyles:
-        bpy.data.linestyles["LineStyle"].thickness = 1.0
-
-def render_obj_from_views(obj_path, output_dir):
-    clear_scene()
-
+def process_single_image(filepath):
+    """
+    Worker function that loads one render, converts it to an outline, 
+    applies the wobble effect, and saves the result.
+    """
     try:
-        bpy.ops.import_scene.obj(filepath=obj_path, use_split_objects=False, use_split_groups=False)
+        # Each worker needs its own noise generator instance
+        noise_generator = PerlinNoise(octaves=OCTAVES, seed=123)
+
+        # 1. Load original render image
+        with Image.open(filepath).convert('L') as img:
+            render_np = np.array(img)
+        
+        # 2. Perform Edge Detection to create black-on-white outline
+        inverted_render = cv2.bitwise_not(render_np)
+        edges = cv2.Canny(inverted_render, threshold1=100, threshold2=200)
+        outline_np = cv2.bitwise_not(edges)
+
+        # 3. Apply Wobble Effect to the new outline
+        augmented_img_np = apply_wobble(outline_np, noise_generator, STRENGTH)
+        
+        # 4. Save the final result
+        augmented_img = Image.fromarray(augmented_img_np)
+        relative_path = os.path.relpath(filepath, SOURCE_DIR)
+        output_path = os.path.join(TARGET_DIR, relative_path)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        augmented_img.save(output_path)
+        
+        return None # Indicate success
     except Exception as e:
-        print(f"[IMPORT FAILED] {obj_path}: {e}")
-        return
+        return f"Could not process file: {filepath}. Error: {e}"
 
-    mesh_objects = [o for o in bpy.context.selected_objects if o.type == 'MESH']
-    if not mesh_objects:
-        print(f"[WARNING] No mesh found in {obj_path}. Skipping.")
-        return
-    obj = mesh_objects[0]
+# --- MAIN EXECUTION BLOCK ---
 
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.mesh.remove_doubles(threshold=0.0001)
-    bpy.ops.mesh.normals_make_consistent(inside=False)
-    bpy.ops.object.mode_set(mode='OBJECT')
+if __name__ == "__main__":
+    if not os.path.isdir(SOURCE_DIR):
+        print(f"Error: Directory '{SOURCE_DIR}' not found. Please check the path.")
+        exit()
 
-    bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-    obj.location = (0, 0, 0)
-    scale = 1.0 / (max(obj.dimensions) + 1e-6)
-    obj.scale = (scale, scale, scale)
+    # 1. Find all files to process
+    all_files = []
+    print(f"Searching for images in '{SOURCE_DIR}'...")
+    for root, _, files in os.walk(SOURCE_DIR):
+        for file in files:
+            if file.endswith('.png'):
+                all_files.append(os.path.join(root, file))
+    
+    print(f"Found {len(all_files)} files to process.")
 
-    ensure_sun()
+    # 2. Set up and run the processing pool
+    num_processes = max(1, multiprocessing.cpu_count() - 1)
+    print(f"Starting processing with {num_processes} parallel processes...")
 
-    for view_name, (loc, rot) in views.items():
-        os.makedirs(output_dir, exist_ok=True)
+    with multiprocessing.Pool(processes=num_processes) as pool:
+        for error_message in tqdm(pool.imap_unordered(process_single_image, all_files, chunksize=10), total=len(all_files)):
+            if error_message:
+                print(error_message)
 
-        bpy.ops.object.camera_add(location=loc)
-        cam = bpy.context.active_object
-        cam.rotation_euler = rot
-        bpy.context.scene.camera = cam
-
-        output_file = os.path.join(output_dir, os.path.basename(obj_path).replace('.obj', f'_{view_name}.png'))
-        bpy.context.scene.render.filepath = output_file
-
-        bpy.ops.render.render(write_still=True)
-        bpy.data.objects.remove(cam, do_unlink=True)
-
-
-# === MAIN EXECUTION (MODIFIED WITH MANIFEST) ===
-
-setup_render()
-
-total_files = sum(
-    len(files)
-    for folder in folders
-    for split in ['train', 'test']
-    if os.path.exists(f'converted/{folder}/{split}')
-    for root, dirs, files in os.walk(f'converted/{folder}/{split}') if any(f.endswith('.obj') for f in files)
-)
-
-print(f"Found {total_files} .obj files to render.")
-
-# Open manifest file and create a writer
-with open('manifest.csv', 'w', newline='') as manifest_file:
-    writer = csv.writer(manifest_file)
-    # Write the header row
-    writer.writerow(['source_obj', 'category', 'split', 'front_view', 'top_view', 'side_view'])
-
-    rendered_count = 0
-    for folder in folders:
-        for split in ['train', 'test']:
-            input_dir = f'converted/{folder}/{split}'
-            output_dir = f'sketches/{folder}/{split}'
-
-            if not os.path.exists(input_dir):
-                continue
-
-            os.makedirs(output_dir, exist_ok=True)
-
-            for file in os.listdir(input_dir):
-                if file.endswith('.obj'):
-                    rendered_count += 1
-                    obj_path = os.path.join(input_dir, file)
-                    
-                    print(f"[{rendered_count}/{total_files}] Rendering: {folder}/{split}/{file}")
-
-                    # --- WRAP THE RENDER CALL IN A TIMEOUT ---
-                    signal.alarm(60) # Set a 60-second timeout
-                    try:
-                        render_obj_from_views(obj_path, output_dir)
-                        
-                        # Log to manifest ONLY if successful
-                        base_name = os.path.basename(file).replace('.obj', '')
-                        front_png = os.path.join(output_dir, f'{base_name}_front.png')
-                        top_png = os.path.join(output_dir, f'{base_name}_top.png')
-                        side_png = os.path.join(output_dir, f'{base_name}_side.png')
-                        writer.writerow([obj_path, folder, split, front_png, top_png, side_png])
-                        
-                        print(f"→ Saved to: {output_dir}\n")
-
-                    except TimeoutException:
-                        print(f"[TIMEOUT] Skipping {obj_path} after 60 seconds.\n")
-                        # You might want to log failures to a separate file
-                    except Exception as e:
-                        print(f"[ERROR] An unexpected error occurred with {obj_path}: {e}\n")
-                    finally:
-                        signal.alarm(0) # Disable the alarm
-                    # --- END OF TIMEOUT WRAPPER ---
-
-print("--- All tasks completed ---")
-print("Manifest file 'manifest.csv' created.")
+    print(f"\nProcessing complete. Final images saved in '{TARGET_DIR}'.")
